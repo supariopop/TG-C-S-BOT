@@ -1,4 +1,4 @@
-iimport asyncio, json, os, time, logging, random, string, threading, sqlite3, gzip, re
+import asyncio, json, os, time, logging, random, string, threading, sqlite3, gzip, re
 from datetime import datetime, timedelta, timezone
 import aiohttp
 from keep_alive import keep_alive
@@ -2401,9 +2401,7 @@ async def main():
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    asyncio.run(main())ode") == code for u in d.get("users", {}).values()): break
-    if k in d.get("users", {}): d["users"][k]["refer_code"] = code
-    return code
+        asyncio.run(main())
 
 def process_ref(new_uid, code, d):
     ref_uid = None
