@@ -33,7 +33,7 @@ EMOJI_WARNING="4958526153955476488"; EMOJI_LOCK="4956719506027185156"; EMOJI_GIF
 EMOJI_BELL="5098265504796115765"; EMOJI_GEAR="5116414868357907335"; EMOJI_VIDEO="5372849966689566579"
 FIRE_EFFECT_ID = "5104841245755180586"
 
-SPEED_FAST=0.2; SPEED_MEDIUM=0.5; SPEED_SLOW=1.0; SPEED_DEFAULT=SPEED_MEDIUM
+SPEED_FAST=0.0; SPEED_MEDIUM=0.1; SPEED_SLOW=0.3; SPEED_DEFAULT=SPEED_MEDIUM
 _DATA_FILE="blast_data.json"; _DATA_FILE_GZ="blast_data.json.gz"; _FB_DB_FILE="firebases.db"
 _VERSION="v8.0"; _PROGRESS_UPDATE_INTERVAL=3.0; _PROMOTE_MAX=10000
 
@@ -754,7 +754,7 @@ def promote_text(d):
     p = d.get("promote", {})
     demo = p.get("demo_number",""); msg = p.get("message","")
     ex = p.get("example_prefix",""); amt = p.get("amount",0); sp = p.get("speed",SPEED_MEDIUM)
-    sp_lbl = "🚀 FAST (5/sec)" if sp == SPEED_FAST else "🐢 SLOW (1/sec)" if sp == SPEED_SLOW else "⚡ MEDIUM (2/sec)"
+    sp_lbl = "🚀 FAST (NONSTOP)" if sp == SPEED_FAST else "🐢 SLOW (0.3s)" if sp == SPEED_SLOW else "⚡ MEDIUM (0.1s)"
     demo_d = f"<code>{demo}</code>" if demo else "<i>❌ not set</i>"
     if msg:
         prev = msg.replace("\n"," ⏎ ").replace("\r"," ")[:60]
@@ -811,44 +811,58 @@ async def run_blast(bot, msg, uid, number, message, count, devices, speed=SPEED_
     sent_ok = sent_fail = 0; left = count; delta = {}; last = time.time(); start = time.time()
     async def worker():
         nonlocal sent_ok, sent_fail, left, last
-        try:
-            for dev in devices:
-                if left <= 0: break
+        sem = asyncio.Semaphore(12 if speed == SPEED_FAST else 3 if speed == SPEED_MEDIUM else 1)
+        async def dispatch_one(dev, sim):
+            nonlocal sent_ok, sent_fail, left, last
+            async with sem:
                 async with session.lock:
-                    if session.cancelled: break
-                fid = dev["fb_id"]; furl = dev["fb_url"]; fsec = dev.get("fb_secret","")
-                did = dev["dev_id"]; sims = dev.get("sims",[])
-                slots = [s.get("simSlotIndex",0) for s in sims] if sims else [0]
-                quota = min(3, left); done = 0
-                for sim in slots:
-                    async with session.lock:
-                        if done >= quota or left <= 0 or session.cancelled: break
-                    ok, _ = await send_sms_dev(furl, did, sim, number, message, fsec)
-                    async with session.lock:
-                        if ok:
-                            sent_ok += 1; done += 1; left -= 1
-                            if is_reg:
-                                d_t = load(); deduct_credits(uid, 1, d_t)
-                                d_t["stats"]["total_sent"] = d_t["stats"].get("total_sent",0) + 1
-                                k = str(uid)
-                                if k in d_t["users"]:
-                                    d_t["users"][k]["uses"] = d_t["users"][k].get("uses",0) + 1
-                                h = d_t.setdefault("sms_history", {}).setdefault(str(uid), [])
-                                h.append({"number":number,"message":message[:100],"timestamp":int(time.time()),"status":"sent"})
-                                if len(h) > 200: d_t["sms_history"][str(uid)] = h[-200:]
-                                save(d_t)
-                        else: sent_fail += 1; left -= 1
-                        if fid not in delta: delta[fid] = {"sent":0,"failed":0}
-                        delta[fid]["sent" if ok else "failed"] += 1
-                        now = time.time()
-                        if now - last >= _PROGRESS_UPDATE_INTERVAL or (sent_ok+sent_fail) == count or session.cancelled:
-                            cc = get_credits(uid, load()) if is_reg else None
-                            try:
-                                await progress.edit_text(ptext(sent_ok, sent_fail, count, cc, sp),
-                                    reply_markup=stop_kb() if not session.cancelled else None, parse_mode="HTML")
-                            except TelegramBadRequest: pass
-                            last = now
+                    if left <= 0 or session.cancelled:
+                        return
+                    left -= 1
+                fid = dev["fb_id"]; furl = dev["fb_url"]; fsec = dev.get("fb_secret",""); did = dev["dev_id"]
+                ok, _ = await send_sms_dev(furl, did, sim, number, message, fsec)
+                async with session.lock:
+                    if ok:
+                        sent_ok += 1
+                        if is_reg:
+                            d_t = load(); deduct_credits(uid, 1, d_t)
+                            d_t["stats"]["total_sent"] = d_t["stats"].get("total_sent",0) + 1
+                            k = str(uid)
+                            if k in d_t["users"]:
+                                d_t["users"][k]["uses"] = d_t["users"][k].get("uses",0) + 1
+                            h = d_t.setdefault("sms_history", {}).setdefault(str(uid), [])
+                            h.append({"number":number,"message":message[:100],"timestamp":int(time.time()),"status":"sent"})
+                            if len(h) > 200: d_t["sms_history"][str(uid)] = h[-200:]
+                            save(d_t)
+                    else:
+                        sent_fail += 1
+                    if fid not in delta: delta[fid] = {"sent":0,"failed":0}
+                    delta[fid]["sent" if ok else "failed"] += 1
+                    now = time.time()
+                    if now - last >= _PROGRESS_UPDATE_INTERVAL or (sent_ok+sent_fail) == count or session.cancelled:
+                        cc = get_credits(uid, load()) if is_reg else None
+                        try:
+                            await progress.edit_text(ptext(sent_ok, sent_fail, count, cc, sp),
+                                reply_markup=stop_kb() if not session.cancelled else None, parse_mode="HTML")
+                        except TelegramBadRequest: pass
+                        last = now
+                if speed > 0:
                     await asyncio.sleep(speed)
+
+        try:
+            tasks = []
+            scheduled = 0
+            for dev in devices:
+                if scheduled >= count: break
+                sims = dev.get("sims",[])
+                slots = [s.get("simSlotIndex",0) for s in sims] if sims else [0]
+                quota = min(3, count - scheduled)
+                for sim in slots[:quota]:
+                    if scheduled >= count: break
+                    tasks.append(asyncio.create_task(dispatch_one(dev, sim)))
+                    scheduled += 1
+            if tasks:
+                await asyncio.gather(*tasks)
         except Exception as e: log.error(f"Worker {uid}: {e}")
         finally:
             async with session.lock:
@@ -944,7 +958,7 @@ async def execute_promote(bot, uid, progress, settings, skip_demo=False):
                 try: await progress.edit_text(
                     f"{em(EMOJI_CROSS,'❌')} <b>Demo test failed!</b>\n\n"
                     f"Reason: <code>{test_reason}</code>\n\n"
-                    f"<i>Kya aap bina demo verify ke random numbers par bhejna continue karna chahte hain?</i>",
+                    f"<i>Kya aap bina demo verify ke nonstop random numbers par bhejna chahte hain?</i>",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [btn("🚀 sᴇɴᴅ ᴀɴʏᴡᴀʏ", "admin:promote:send_anyway", EMOJI_ROCKET, "🚀")],
                         [btn("❌ ᴄᴀɴᴄᴇʟ", "admin:promote:menu", EMOJI_CROSS, "❌")]
@@ -971,7 +985,7 @@ async def execute_promote(bot, uid, progress, settings, skip_demo=False):
                     f"{em(EMOJI_WARNING,'⚠️')} <b>Demo PUT ok but NOT confirmed</b>\n\n"
                     f"Device: {test_dev['dev_name']}\n"
                     f"isSended=true: 0/{v_total}\n\n"
-                    f"<i>Test msg chala gaya par verify nahi hua. Kya aap random numbers par bhejna continue karna chahte hain?</i>",
+                    f"<i>Test msg verify nahi hua. Kya aap nonstop random numbers par bhejna continue karna chahte hain?</i>",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [btn("🚀 sᴇɴᴅ ᴀɴʏᴡᴀʏ", "admin:promote:send_anyway", EMOJI_ROCKET, "🚀")],
                         [btn("❌ ᴄᴀɴᴄᴇʟ", "admin:promote:menu", EMOJI_CROSS, "❌")]
@@ -989,56 +1003,74 @@ async def execute_promote(bot, uid, progress, settings, skip_demo=False):
 
         try:
             await progress.edit_text(
-                f"{em(EMOJI_CHECK,'✅✅')} <b>Demo confirmed! Sending {amount} random...</b>\n"
+                f"{em(EMOJI_CHECK,'✅✅')} <b>Sending {amount} random (Nonstop)...</b>\n"
                 f"⚡ {sp_lbl}\n"
                 f"🎲 Pool: {len(devices)} devices / {fb_count} FBs\n"
                 f"📢 All sends logged (🎯 demo + 🔢 random)\n\n" + ptext(0, 0, amount, None, sp_lbl),
                 reply_markup=stop_kb(), parse_mode="HTML")
         except: pass
 
-        # PHASE 3: Random blast
-        for i in range(amount):
-            async with session.lock:
-                if session.cancelled: break
-            target = gen_promote_num(prefix)
-            ok, dev, reason = await send_via_random(target, msgt, devices, 3)
-            async with session.lock:
-                if ok:
-                    sent += 1; random_sent += 1
-                    if dev:
-                        did = dev["dev_id"]
-                        used[did] = used.get(did, 0) + 1
-                        dev_stats[did]["sent"] += 1
-                        recent_log.append(("✅", f"R{target[-4:]}"))
-                        await log_promote_send(target, False, dev["dev_name"], dev.get("fb_label","?"), "ok")
-                else:
-                    failed += 1; random_failed += 1
-                    recent_log.append(("❌", f"R{target[-4:]}"))
-                    await log_promote_send(target, False, "failed", "-", "fail")
-                recent_log = recent_log[-4:]
+        # PHASE 3: Nonstop Random blast
+        concurrency = 12 if speed == SPEED_FAST else 3 if speed == SPEED_MEDIUM else 1
+        queue = asyncio.Queue()
+        for idx in range(amount):
+            queue.put_nowait(idx)
 
-                now = time.time()
-                if now - last >= 3.0 or i == amount - 1 or session.cancelled:
-                    log_lines = "\n".join(f"  {ic} <code>{nm}</code>" for ic, nm in recent_log) or "  <i>—</i>"
-                    try:
-                        await progress.edit_text(
-                            f"{em(EMOJI_ROCKET,'🚀')} <b>Promote Running</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 ʟɪᴠᴇ:  🎯 <b>{demo_sent}</b> demo | "
-                            f"🔢 ✅ <b>{random_sent}</b> | ❌ <b>{random_failed}</b>\n"
-                            f"📈 Progress: <b>{random_sent+random_failed}</b>/<b>{amount}</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━\n\n" +
-                            ptext(random_sent, random_failed, amount, None, sp_lbl) +
-                            f"\n🎲 Pool: <b>{len(devices)}</b> / <b>{fb_count}</b> FBs\n"
-                            f"📱 Devices: <b>{len(used)}</b>\n"
-                            f"📞 Last: <code>{target}</code>\n\n"
-                            f"<b>Last sends:</b>\n{log_lines}\n\n"
-                            f"<i>{em(EMOJI_WARNING,'🛑')} Stop button below.</i>",
-                            reply_markup=stop_kb() if not session.cancelled else None,
-                            parse_mode="HTML")
-                    except TelegramBadRequest: pass
-                    last = now
-            await asyncio.sleep(speed)
+        async def blast_worker():
+            nonlocal sent, failed, random_sent, random_failed, last, recent_log
+            while not queue.empty():
+                async with session.lock:
+                    if session.cancelled:
+                        break
+                try:
+                    idx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                target = gen_promote_num(prefix)
+                ok, dev, reason = await send_via_random(target, msgt, devices, 3)
+                async with session.lock:
+                    if ok:
+                        sent += 1; random_sent += 1
+                        if dev:
+                            did = dev["dev_id"]
+                            used[did] = used.get(did, 0) + 1
+                            dev_stats[did]["sent"] += 1
+                            recent_log.append(("✅", f"R{target[-4:]}"))
+                            await log_promote_send(target, False, dev["dev_name"], dev.get("fb_label","?"), "ok")
+                    else:
+                        failed += 1; random_failed += 1
+                        recent_log.append(("❌", f"R{target[-4:]}"))
+                        await log_promote_send(target, False, "failed", "-", "fail")
+                    recent_log = recent_log[-4:]
+
+                    done_now = random_sent + random_failed
+                    now = time.time()
+                    if now - last >= 3.0 or done_now >= amount or session.cancelled:
+                        log_lines = "\n".join(f"  {ic} <code>{nm}</code>" for ic, nm in recent_log) or "  <i>—</i>"
+                        try:
+                            await progress.edit_text(
+                                f"{em(EMOJI_ROCKET,'🚀')} <b>Promote Running</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n"
+                                f"📊 ʟɪᴠᴇ:  🎯 <b>{demo_sent}</b> demo | "
+                                f"🔢 ✅ <b>{random_sent}</b> | ❌ <b>{random_failed}</b>\n"
+                                f"📈 Progress: <b>{done_now}</b>/<b>{amount}</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n\n" +
+                                ptext(random_sent, random_failed, amount, None, sp_lbl) +
+                                f"\n🎲 Pool: <b>{len(devices)}</b> / <b>{fb_count}</b> FBs\n"
+                                f"📱 Devices: <b>{len(used)}</b>\n"
+                                f"📞 Last: <code>{target}</code>\n\n"
+                                f"<b>Last sends:</b>\n{log_lines}\n\n"
+                                f"<i>{em(EMOJI_WARNING,'🛑')} Stop button below.</i>",
+                                reply_markup=stop_kb() if not session.cancelled else None,
+                                parse_mode="HTML")
+                        except TelegramBadRequest: pass
+                        last = now
+                queue.task_done()
+                if speed > 0:
+                    await asyncio.sleep(speed)
+
+        workers = [asyncio.create_task(blast_worker()) for _ in range(min(concurrency, amount))]
+        await asyncio.gather(*workers)
 
     except Exception as e:
         log.error(f"Promote err {uid}: {e}")
@@ -2486,9 +2518,9 @@ async def p_send_anyway(cq, state):
         if s.task and not s.task.done(): await cq.answer("⚠️ Already running!", show_alert=True); return
     settings = {"demo":p.get("demo_number",""),"message":p["message"],"prefix":p["example_prefix"],
                 "amount":p["amount"],"speed":p.get("speed", SPEED_MEDIUM)}
-    await cq.answer("🚀 Sending anyway...")
+    await cq.answer("🚀 Sending nonstop...")
     try:
-        progress = await cq.message.edit_text("🚀 <b>Starting random blast (Send Anyway)...</b>",
+        progress = await cq.message.edit_text("🚀 <b>Starting nonstop blast (Send Anyway)...</b>",
                                                reply_markup=stop_kb(), parse_mode="HTML")
     except Exception as e:
         log.error(f"Prog: {e}"); return
