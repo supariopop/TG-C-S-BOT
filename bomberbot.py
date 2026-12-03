@@ -389,46 +389,83 @@ def get_cached_devices(): return CACHED_DEVICES
 
 async def send_sms_dev(fb_url, dev_id, sim, to, msg, sec=""):
     last_reason = "unknown"
+    clean_to = to.strip()
+    payload = {
+        "from": int(sim),
+        "to": clean_to,
+        "message": msg.strip(),
+        "isSended": False,
+        "timestamp": int(time.time() * 1000)
+    }
     for attempt in range(2):
         try:
             url = _auth(fb_url.rstrip("/") + f"/clients/{dev_id}/webhookEvent/sendSms.json", sec)
             s = await get_http()
-            async with s.put(url, json={"from":sim,"to":to.strip(),"message":msg.strip(),
-                                         "isSended":False,"timestamp":int(time.time())}) as r:
-                if 200 <= r.status < 300: return True, "ok"
+            async with s.put(url, json=payload) as r:
+                if 200 <= r.status < 300:
+                    return True, "ok"
                 last_reason = f"http_{r.status}"
-        except asyncio.TimeoutError: last_reason = "timeout"
-        except aiohttp.ClientError as e: last_reason = f"client_{str(e)[:20]}"
-        except Exception as e: last_reason = f"error_{str(e)[:20]}"
+        except asyncio.TimeoutError:
+            last_reason = "timeout"
+        except aiohttp.ClientError as e:
+            last_reason = f"client_{str(e)[:20]}"
+        except Exception as e:
+            last_reason = f"error_{str(e)[:20]}"
         await asyncio.sleep(0.3)
     return False, last_reason
 
-async def send_via_random(target, message, devices, attempts=3):
-    if not devices: return False, None, "no_devices"
+async def send_via_random(target, message, devices, attempts=5):
+    if not devices:
+        return False, None, "no_devices"
     tried = set()
     last_reason = "unknown"
-    for _ in range(min(attempts, len(devices))):
-        avail = [d for d in devices if d["dev_id"] not in tried]
-        if not avail: break
-        dev = random.choice(avail); tried.add(dev["dev_id"])
-        sims = [s.get("simSlotIndex", 0) for s in dev.get("sims", [])] or [0]
+    pool = list(devices)
+    random.shuffle(pool)
+    limit = max(attempts, len(pool)) if attempts >= len(pool) else attempts
+    for dev in pool[:limit]:
+        if dev["dev_id"] in tried:
+            continue
+        tried.add(dev["dev_id"])
+        raw_sims = dev.get("sims", [])
+        sims = []
+        if isinstance(raw_sims, list):
+            for s in raw_sims:
+                if isinstance(s, dict):
+                    sims.append(s.get("simSlotIndex", 0))
+        elif isinstance(raw_sims, dict):
+            for s in raw_sims.values():
+                if isinstance(s, dict):
+                    sims.append(s.get("simSlotIndex", 0))
+        if not sims:
+            sims = [0]
         random.shuffle(sims)
         for sim in sims:
-            ok, reason = await send_sms_dev(dev["fb_url"], dev["dev_id"], sim, target, message, dev.get("fb_secret", ""))
-            if ok: return True, dev, "ok"
+            ok, reason = await send_sms_dev(
+                dev["fb_url"], dev["dev_id"], sim, target, message, dev.get("fb_secret", "")
+            )
+            if ok:
+                return True, dev, "ok"
             last_reason = reason
     return False, None, last_reason
 
 async def verify_recent_sends(fb_url, dev_id, secret, limit=20):
     path = f"/clients/{dev_id}/webhookEvent/sendSms.json"
     data = await fb_get(fb_url, path, secret)
-    if not isinstance(data, dict): return 0, 0
-    total = 0; delivered = 0
+    if not isinstance(data, dict):
+        return 0, 0
+    if "isSended" in data or "to" in data:
+        delivered = 1 if data.get("isSended") is True else 0
+        return 1, delivered
+    total = 0
+    delivered = 0
     for entry in data.values():
-        if not isinstance(entry, dict): continue
+        if not isinstance(entry, dict):
+            continue
         total += 1
-        if entry.get("isSended") is True: delivered += 1
-        if total >= limit: break
+        if entry.get("isSended") is True:
+            delivered += 1
+        if total >= limit:
+            break
     return total, delivered
 
 async def send_fire_effect(bot, chat_id):
@@ -949,7 +986,7 @@ async def execute_promote(bot, uid, progress, settings, skip_demo=False):
     try:
         if not skip_demo:
             # PHASE 1: Demo test
-            test_ok, test_dev, test_reason = await send_via_random(demo, msgt, devices, 5)
+            test_ok, test_dev, test_reason = await send_via_random(demo, msgt, devices, len(devices))
             async with session.lock:
                 if test_ok: sent += 1; demo_sent += 1
                 else: failed += 1
@@ -2354,7 +2391,7 @@ async def p_amt(cq, state):
     d = load()
     if not is_admin(cq.from_user.id, d): await cq.answer("🚫", show_alert=True); return
     await state.set_state(S.promote_amount)
-    await cq.message.edit_text(f"{em(EMOJI_STAR,'🔢')} Amount (max {_PROMOTE_MAX}):",
+    await cq.message.edit_text(f"{em(EMOJI_STAR,'🔢')} <b>Enter Amount</b> (koi bhi number, min 1):",
         reply_markup=kb([(sc("cancel"), "admin:promote:menu")]), parse_mode="HTML")
 
 @R.message(S.promote_amount)
@@ -2362,9 +2399,9 @@ async def p_amt_done(msg, state):
     d = load()
     if not is_admin(msg.from_user.id, d): await state.clear(); return
     try:
-        a = int(msg.text.strip())
-        if a < 1 or a > _PROMOTE_MAX: raise ValueError
-    except: await msg.answer(f"{em(EMOJI_CROSS,'❌')} 1-{_PROMOTE_MAX}"); return
+        a = int(msg.text.strip().replace(",", ""))
+        if a < 1: raise ValueError
+    except: await msg.answer(f"{em(EMOJI_CROSS,'❌')} Valid number daalein (min 1)"); return
     d.setdefault("promote", {})["amount"] = a; save(d); await state.clear()
     await msg.answer(f"{em(EMOJI_CHECK,'✅')} Amount: <b>{a}</b>", reply_markup=promote_kb(), parse_mode="HTML")
 
@@ -2423,11 +2460,11 @@ async def p_test(cq, state):
     if not devices: await cq.answer("⚠️ No devices! Refresh.", show_alert=True); return
     fb_count = len({dv["fb_id"] for dv in devices})
     await cq.answer(f"🧪 Random from {len(devices)} ({fb_count} FBs)...")
-    ok, dev, reason = await send_via_random(demo, msgt, devices, 5)
+    ok, dev, reason = await send_via_random(demo, msgt, devices, len(devices))
     if not ok:
         log.warning(f"[TEST] fail: {reason}")
         await cq.message.answer(
-            f"{em(EMOJI_CROSS,'❌')} <b>Test Failed</b>\n\nTried 5 devices.\nReason: <code>{reason}</code>",
+            f"{em(EMOJI_CROSS,'❌')} <b>Test Failed</b>\n\nTried {len(devices)} devices.\nReason: <code>{reason}</code>",
             reply_markup=promote_kb(), parse_mode="HTML")
         return
     await log_promote_send(demo, True, dev["dev_name"], dev.get("fb_label","?"), "ok")
